@@ -108,6 +108,7 @@ class WeightSender(WBEndpoint):
         shard_spec: ShardSpec,
         load_spec: LoadSpec,
         wksd: dict[str, torch.Tensor],
+        source_dtype_spec: dict[str, torch.dtype] | None = None,
     ) -> None:
         self.cuda_device = f"cuda:{torch.cuda.current_device()}"
 
@@ -122,6 +123,8 @@ class WeightSender(WBEndpoint):
         self.rank = rank
         self.shard_spec = shard_spec
         self.dtype_spec = {}
+        # This rank's own per-name dtypes; connect rejects rollout dtypes they cannot be copied into.
+        self.source_dtype_spec = source_dtype_spec
         # HF<->worker mapping + live params; the fused model->wire CopyPlan is built once at connect.
         self.load_spec = load_spec
         self.wksd = wksd

@@ -400,6 +400,43 @@ def _canonical_dtype_spec(
     return {name: merged[name] for name in sorted(merged)}
 
 
+def _copies_losslessly(src: torch.dtype, dst: torch.dtype) -> bool:
+    """True when every ``src`` value survives a cast to ``dst`` unchanged (same dtype or float widening)."""
+    if src == dst:
+        return True
+    return src.is_floating_point and dst.is_floating_point and dst.itemsize > src.itemsize
+
+
+def _check_sender_dtypes(
+    source_dtype_specs: list[dict[str, torch.dtype] | None],
+    wire_dtype_spec: dict[str, torch.dtype],
+) -> None:
+    """Reject trainer tensors whose rollout dtype they cannot be copied into unchanged.
+
+    The wire carries the rollout's dtype and the sender casts into it without rescaling, so a narrower or
+    quantized rollout dtype (e.g. FP8 against a BF16 trainer) would silently receive wrong values even when
+    each side's own ``load_weights`` is a pure copy. A lossless float widening (GLM-5's FP32 ``k_norm``
+    against Megatron's BF16) stays allowed. ``None`` marks a rank that did not report its dtypes.
+    """
+    bad = [
+        (name, rank, src, wire_dtype_spec[name])
+        for rank, spec in enumerate(source_dtype_specs)
+        for name, src in (spec or {}).items()
+        if name in wire_dtype_spec and not _copies_losslessly(src, wire_dtype_spec[name])
+    ]
+    if bad:
+        sample = ", ".join(
+            f"{name}: trainer rank {rank} {src} -> rollout {dst}"
+            for name, rank, src, dst in bad[:10]
+        )
+        raise ValueError(
+            f"trainer and rollout weight dtypes differ for {len(bad)} tensor(s): {sample}. WeightBridge "
+            "copies trainer values into the rollout dtype without rescaling, so it supports only identical "
+            "dtypes or a lossless float widening (e.g. BF16 -> FP32); a quantized (e.g. FP8) or narrower "
+            "rollout dtype would receive corrupted weights."
+        )
+
+
 def _arena_slot_offset(off: int, ri: int, depth: int, stride: int) -> int:
     """Absolute byte offset of a per-round region inside a depth-buffered arena slot.
 
@@ -2845,6 +2882,12 @@ class WBEndpoint:
         # All workers plan independently below.  Start them from the same stable name order even though
         # each worker's local dtype map contains a different subset/insertion order.
         self.dtype_spec = _canonical_dtype_spec(all_dtype_specs)
+        # Senders report their own dtypes only for this check; the wire layout follows the receivers'.
+        all_source_dtype_specs: list = [None] * ws
+        dist.all_gather_object(
+            all_source_dtype_specs, getattr(self, "source_dtype_spec", None), group=grp
+        )
+        _check_sender_dtypes(all_source_dtype_specs[:sender_ws], self.dtype_spec)
 
         # Who is physically co-located with whom. Gathered BEFORE the big metadata exchange because the
         # same-node CUDA-IPC exports below (pack buffers + events) are built into that exchange, and we only

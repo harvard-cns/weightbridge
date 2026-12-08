@@ -6,9 +6,9 @@
 
 """Shared WeightBridge frontend adapters.
 
-:class:`BaseAdapter` runs specgen (infer + verify) in :meth:`__init__` and stores the
-resulting :class:`~wbridge.utils.data.LoadSpec`.  Framework-specific subclasses only build an
-:class:`AdapterContext` and forward it.
+:class:`BaseAdapter` runs specgen (infer, then verify against the real ``load_weights``) in
+:meth:`__init__` and stores the resulting :class:`~wbridge.utils.data.LoadSpec`.  Framework-specific
+subclasses only build an :class:`AdapterContext` and forward it.
 
 :class:`SenderAdapter` wraps a :class:`~wbridge.backend.sender.WeightSender`; :class:`ReceiverAdapter`
 wraps a :class:`~wbridge.backend.receiver.WeightReceiver` and applies each round's partial buffer into
@@ -35,7 +35,7 @@ from wbridge.utils.specgen import (
     HFWeightFetcher,
     infer_load_spec,
     LoadWeightsFn,
-    verify_load_spec,
+    verify_load_weights_is_copy,
     WksdFactory,
 )
 
@@ -148,7 +148,11 @@ class BaseAdapter:
             ctx.wksd_factory,
             ctx.load_weights,
         )
-        verify_load_spec(ctx.hf_weights, ctx.wksd_factory, self.load_spec)
+        # Fails loudly if load_weights changes values (quantizes, rescales, derives tensors), which
+        # probing cannot detect and WeightBridge's byte copies cannot reproduce.
+        verify_load_weights_is_copy(
+            ctx.hf_weights, ctx.wksd_factory, self.load_spec, ctx.load_weights
+        )
 
         self.dtype_spec = _dtype_spec_from_load_spec(self.load_spec, ctx.wksd_factory())
         logical_cap = logical_tensor_cap_bytes()
@@ -189,6 +193,7 @@ class SenderAdapter(BaseAdapter):
             self.src_shard_spec,
             self.load_spec,
             self.wksd,
+            source_dtype_spec=self.dtype_spec,
         )
         _dump_loadspec_if_requested(
             "sender",

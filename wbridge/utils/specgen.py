@@ -97,6 +97,14 @@ _SPECGEN_CUDA_MAX_LIVE_SOURCE_TENSORS = 2
 logger = logging.getLogger(__name__)
 
 
+class LoadWeightsNotCopyError(ValueError):
+    """``load_weights`` changes checkpoint values instead of copying them.
+
+    WeightBridge writes checkpoint-layout bytes straight into the worker tensors, so it cannot serve a
+    framework whose ``load_weights`` quantizes, rescales or derives tensors at load time.
+    """
+
+
 def _select_probe_build_device(
     hf_names: list[str],
     source_pieces: dict[str, list["_LogicalSourcePiece"]],
@@ -340,6 +348,54 @@ def verify_load_spec(
             f"verify_load_spec: mismatch on worker key {k}"
         )
     logger.info("verify_load_spec: LoadSpec verification succeeded")
+
+
+def verify_load_weights_is_copy(
+    hf_weights: HFWeightFetcher,
+    wksd_factory: WksdFactory,
+    load_spec: LoadSpec,
+    lw: LoadWeightsFn,
+) -> None:
+    """Check that ``lw`` on the real checkpoint loads exactly what *load_spec* reconstructs.
+
+    Probing alone cannot see a ``load_weights`` that changes values: its encoded indices survive only
+    through a pure copy, and :func:`infer_load_spec` restores *wksd* through the inferred spec itself.
+    This zeroes every worker tensor, runs the framework's ``lw`` once on the real weights, and compares
+    the result with *load_spec* applied to the same weights.  A quantizing or rescaling loader changes
+    mapped elements; a loader that derives tensors at load time (scales, fused buffers) writes elements
+    the spec does not map.  Either raises :class:`LoadWeightsNotCopyError`.  On success *wksd* holds the
+    real weights, with unmapped elements zero exactly as after probing.
+    """
+    wksd = wksd_factory()
+    assert wksd, "wksd must be non-empty"
+    for v in wksd.values():
+        v.zero_()
+    lw(hf_weights)
+    # load_weights may replace parameter tensors (e.g. SGLang MoE expert fusion).
+    wksd = wksd_factory()
+    expected = {k: torch.zeros_like(v, device="cpu") for k, v in wksd.items()}
+    load_spec.load_from_full(hf_weights, expected)
+
+    mismatches: list[tuple[str, int, int]] = []
+    for k, v in wksd.items():
+        e = expected[k].to(v.device)
+        if torch.equal(e, v):
+            continue
+        differ = e != v
+        if v.is_floating_point():
+            differ &= ~(e.isnan() & v.isnan())
+        n = int(differ.sum().item())
+        if n:
+            mismatches.append((k, n, v.numel()))
+    if mismatches:
+        sample = ", ".join(f"{k} ({n}/{numel} elements)" for k, n, numel in mismatches[:10])
+        raise LoadWeightsNotCopyError(
+            f"load_weights does not copy checkpoint values unchanged into {len(mismatches)} worker "
+            f"tensor(s): {sample}. WeightBridge writes checkpoint-layout bytes straight into the worker "
+            "tensors, so it cannot serve a load_weights that quantizes (e.g. FP8 at load), rescales or "
+            "derives tensors at load time."
+        )
+    logger.info("verify_load_weights_is_copy: load_weights matches the LoadSpec on real weights")
 
 
 # ---------------------------------------------------------------------------
@@ -732,10 +788,23 @@ def _extract_shards_greedy(
             entries.pop(0)
             continue
 
-        hf_name = idx_to_name[nid]
-        hf_shape = hf_shapes[hf_name]
+        # A pure-copy load_weights returns only indices that were sent; anything else means it did
+        # arithmetic on the probe values.
+        hf_name = idx_to_name.get(nid) if val0 > 0 else None
+        hf_shape = hf_shapes[hf_name] if hf_name is not None else ()
         hf_ndim = len(hf_shape)
         coords0 = _decode_coords(val0, hf_shape, n_bits)
+        used_bits = n_bits + _coord_bits_for_shape(hf_shape)
+        if (
+            hf_name is None
+            or val0 >> used_bits
+            or any(c >= max(d, 1) for c, d in zip(coords0[1:], hf_shape))
+        ):
+            raise LoadWeightsNotCopyError(
+                f"load_weights returned probe value {val0} at worker element ({r0}, {c0}), which no "
+                "checkpoint element was sent as: load_weights does arithmetic on checkpoint values "
+                "(e.g. quantizes or rescales them) instead of copying them."
+            )
 
         # ---- Find v_right (entry at (r0, c0+1)) and v_down (at (r0+1, c0)) ----
         v_right = 0
@@ -1608,7 +1677,17 @@ def infer_load_spec(
     # tensors it needs, keeping only a small fraction of the checkpoint resident for a typical rank.
     t3 = time.time()
     wksd = wksd_factory()
-    result.load_from_full(hf_weights, wksd)
+    try:
+        result.load_from_full(hf_weights, wksd)
+    except (RuntimeError, IndexError, ValueError) as e:
+        # A load_weights that does arithmetic can turn probe values into other valid probe
+        # values, yielding a spec whose boxes do not fit the real tensors.
+        raise LoadWeightsNotCopyError(
+            f"the load spec inferred from load_weights cannot be applied ({e}); "
+            "load_weights most likely changes checkpoint values instead of copying them. "
+            "WeightBridge cannot serve a load_weights that quantizes (e.g. FP8 at load), "
+            "rescales or derives tensors at load time."
+        ) from e
     logger.info("wksd restore via LoadSpec completed in %.2fs", time.time() - t3)
 
     return result
@@ -1687,10 +1766,12 @@ __all__ = [
     "DEFAULT_SPECGEN_I64_CAP_BYTES",
     "HFWeightFetcher",
     "LoadWeightsFn",
+    "LoadWeightsNotCopyError",
     "SPECGEN_I64_CAP_ENV",
     "WksdFactory",
     "hf_weights_from_checkpoint",
     "infer_load_spec",
     "specgen_i64_cap_bytes",
     "verify_load_spec",
+    "verify_load_weights_is_copy",
 ]
