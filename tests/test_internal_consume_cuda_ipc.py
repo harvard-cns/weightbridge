@@ -15,6 +15,22 @@ import pytest
 torch = pytest.importorskip("torch")
 
 
+def _two_peer_gpus() -> bool:
+    # Peer access fails between MIG slices or GPUs without a P2P path; the consumer would then die at
+    # _enable_cuda_peer_access and leave the parent waiting out its poll timeout.
+    return (
+        torch.cuda.device_count() >= 2
+        and torch.cuda.can_device_access_peer(0, 1)
+        and torch.cuda.can_device_access_peer(1, 0)
+    )
+
+
+_needs_two_peer_gpus = pytest.mark.skipif(
+    not _two_peer_gpus(),
+    reason="internal consume CUDA-IPC test needs 2 GPUs with peer access",
+)
+
+
 def _ipc_source(send: multiprocessing.connection.Connection, release) -> None:
     from torch.multiprocessing.reductions import reduce_tensor
 
@@ -244,9 +260,7 @@ def _event_ipc_consumer(
     release.set()
 
 
-@pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="internal consume CUDA-IPC test needs 2 GPUs"
-)
+@_needs_two_peer_gpus
 def test_internal_consume_reads_peer_ipc_memory_in_one_kernel() -> None:
     """A consumer process directly reads an IPC-exported peer allocation over NVLink."""
     ctx = torch.multiprocessing.get_context("spawn")
@@ -277,9 +291,7 @@ def test_internal_consume_reads_peer_ipc_memory_in_one_kernel() -> None:
     assert consumer.exitcode == 0
 
 
-@pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="internal consume CUDA-IPC test needs 2 GPUs"
-)
+@_needs_two_peer_gpus
 def test_internal_consume_reads_mixed_dtype_peer_ipc_memory() -> None:
     """A BF16/FP32 lane reads peer IPC memory once per dtype without byte corruption."""
     ctx = torch.multiprocessing.get_context("spawn")
@@ -310,9 +322,7 @@ def test_internal_consume_reads_mixed_dtype_peer_ipc_memory() -> None:
     assert consumer.exitcode == 0
 
 
-@pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="internal consume CUDA-IPC test needs 2 GPUs"
-)
+@_needs_two_peer_gpus
 def test_internal_consume_waits_reused_peer_ipc_event() -> None:
     """The reader-device IPC event import orders a delayed producer copy before peer reads."""
     ctx = torch.multiprocessing.get_context("spawn")
